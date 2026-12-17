@@ -120,7 +120,7 @@ def get_disk_usage():
         and path not like '/boot%'
         and path not like '/run%'
         and used_percent is not null
-        and time >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - INTERVAL '10 minutes')
+        and time >= now() - INTERVAL '10 minutes'
     ORDER BY host, used_percent DESC
     """
 
@@ -162,14 +162,14 @@ def get_load_averages():
     if not default_ds:
         return {}
     
-    # Requête avec timezone Paris pour correspondre à la configuration du serveur
+    # now() et time en timestamptz : fenêtre juste quel que soit le fuseau de PostgreSQL
     sql = """
     SELECT
       host,
       round(avg(load1)::numeric, 1) AS load1
     FROM system
     WHERE
-      time >= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC' - INTERVAL '30 minutes')
+      time >= now() - INTERVAL '30 minutes'
       AND load1 IS NOT NULL
     GROUP BY host
     ORDER BY host
