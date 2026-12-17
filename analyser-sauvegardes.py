@@ -85,9 +85,146 @@ def get_latest_backups():
     return backups_data
 
 
-def send_summary_email(all_backups, alerts):
+# Serveurs au modèle de sauvegarde (instantanés) : table sauvegarde, une ligne par passage de sauvegarde-serveur.sh
+MODEL_MAX_AGE_H = 13          # 2 passages par jour (13:00 et 19:00) : au-delà, un passage a été manqué
+MODEL_MIN_FREE_PCT = 10       # disque du serveur de sauvegarde
+
+
+def get_model_backups():
+    """Dernier passage de chaque serveur au modèle (table sauvegarde) ; [] si la table est vide ou absente"""
+    sql = """
+    SELECT DISTINCT ON (server)
+        server, host, time, status, anomaly_count, coalesce(anomalies, '') AS anomalies, snapshot,
+        duration_s, snapshot_count, disk_size, disk_free, dumps::text AS dumps,
+        (SELECT max(o.time) FROM sauvegarde o WHERE o.server = s.server AND o.status = 'OK') AS last_ok
+    FROM sauvegarde s
+    ORDER BY server, time DESC
+    """
+    try:
+        default_ds = find_default_datasource(get_datasources(GRAFANA_URL, API_TOKEN))
+        if not default_ds:
+            return []
+        results = query_timescale(GRAFANA_URL, API_TOKEN, default_ds.get('uid'), sql)
+        rows = []
+        for result in (results or {}).get('results', {}).values():
+            for frame in result.get('frames', []):
+                names = [f['name'] for f in frame.get('schema', {}).get('fields', [])]
+                values = frame.get('data', {}).get('values', [])
+                for i in range(len(values[0]) if values else 0):
+                    rows.append({n: values[k][i] for k, n in enumerate(names)})
+    except Exception as e:
+        print(f"Table sauvegarde illisible : {e}")
+        return []
+
+    now = datetime.now(timezone.utc)
+    model = []
+    for r in rows:
+        t = datetime.fromtimestamp(r['time'] / 1000, tz=timezone.utc) if r.get('time') else None
+        last_ok = datetime.fromtimestamp(r['last_ok'] / 1000, tz=timezone.utc) if r.get('last_ok') else None
+        free_pct = 100 * r['disk_free'] / r['disk_size'] if r.get('disk_size') else None
+        is_late = last_ok is None or (now - last_ok).total_seconds() / 3600 > MODEL_MAX_AGE_H
+        is_anomaly = r.get('status') != 'OK'
+        is_disk_low = free_pct is not None and free_pct < MODEL_MIN_FREE_PCT
+        model.append({
+            'server': r['server'], 'host': r['host'], 'time': t, 'last_ok': last_ok,
+            'status': r.get('status'), 'anomalies': r.get('anomalies') or '',
+            'snapshot': r.get('snapshot'), 'snapshot_count': r.get('snapshot_count'),
+            'free_pct': free_pct, 'disk_free': r.get('disk_free'),
+            'dumps': json.loads(r['dumps']) if r.get('dumps') else {},
+            'is_late': is_late, 'is_anomaly': is_anomaly, 'is_disk_low': is_disk_low,
+            'has_alert': is_late or is_anomaly or is_disk_low,
+        })
+    return sorted(model, key=lambda m: (not m['has_alert'], m['server']))
+
+
+def exclude_model_hosts(backups, model):
+    """Retire de file_info les serveurs passés au modèle (anciennes lignes .tgz / .sql.gz qui ne sont plus mises à jour) :
+    hôte = serveur de sauvegarde, ou serveur Odoo (nom complet ou un de ses mots : « dynamicmotion » pour odoo.dynamicmotion.ch)"""
+    hosts = set()
+    for m in model:
+        hosts.add(m['host'])
+        hosts.add(m['server'])
+        hosts.update(m['server'].split('.'))
+    hosts -= {'odoo', 'com', 'fr', 'ch', 'eu', 'org'}
+    return [b for b in backups if b['host'] not in hosts]
+
+
+def model_subject(model):
+    """Partie du sujet pour les serveurs au modèle"""
+    if not model:
+        return ""
+    nb_ok = sum(1 for m in model if not m['has_alert'])
+    icon = "✅" if nb_ok == len(model) else "🔴"
+    return f", {icon} {nb_ok}/{len(model)} serveurs au modèle OK"
+
+
+def model_html(model):
+    """Tableau HTML des serveurs au modèle"""
+    if not model:
+        return ""
+    now = datetime.now(timezone.utc)
+    red = 'style="background-color: red; color: white; font-weight: bold;"'
+    html = """
+    <h2 style="margin-top: 20px;">📸 Serveurs au modèle de sauvegarde (instantanés)</h2>
+    <table>
+        <tr>
+            <th>Statut</th>
+            <th>Serveur Odoo</th>
+            <th>Serveur de sauvegarde</th>
+            <th>Dernier passage</th>
+            <th style="text-align: right;">Dernier OK (heures)</th>
+            <th>Bases</th>
+            <th style="text-align: right;">Instantanés</th>
+            <th style="text-align: right;">Disque libre</th>
+        </tr>
+"""
+    for m in model:
+        last = m['time'].astimezone(ZoneInfo('Europe/Paris')).strftime('%d/%m %H:%M') if m['time'] else "N/A"
+        age = f"{(now - m['last_ok']).total_seconds() / 3600:.1f}h" if m['last_ok'] else "jamais"
+        dumps = ", ".join(f"{b} {s / (1024 * 1024):.1f} Mo" for b, s in sorted(m['dumps'].items())) or "aucun dump"
+        free = f"{m['free_pct']:.0f} % ({m['disk_free'] / 1024 ** 3:.0f} Go)" if m['free_pct'] is not None else "N/A"
+        html += f"""
+        <tr>
+            <td class="{'alert' if m['has_alert'] else 'ok'}">{'🔴' if m['has_alert'] else '✅'}</td>
+            <td>{m['server']}</td>
+            <td>{m['host']}</td>
+            <td {red if m['is_anomaly'] else ''}>{last} {m['status']}</td>
+            <td style="text-align: right;" {red if m['is_late'] else ''}>{age}</td>
+            <td>{dumps}</td>
+            <td style="text-align: right;">{m['snapshot_count']}</td>
+            <td style="text-align: right;" {red if m['is_disk_low'] else ''}>{free}</td>
+        </tr>
+"""
+        if m['anomalies']:
+            html += f"""
+        <tr><td></td><td colspan="7" style="color: red;">{m['anomalies'].replace(chr(10), '<br>')}</td></tr>
+"""
+    html += """
+    </table>
+    <p style="color: #666; font-size: 12px;">Rouge : dernier passage en anomalie, aucun passage réussi depuis plus de """ \
+        + f"{MODEL_MAX_AGE_H} h, ou moins de {MODEL_MIN_FREE_PCT} % de disque libre.</p>\n"
+    return html
+
+
+def model_text(model):
+    """Version texte des serveurs au modèle"""
+    if not model:
+        return ""
+    now = datetime.now(timezone.utc)
+    text = "\nServeurs au modèle de sauvegarde (instantanés) :\n\n"
+    for m in model:
+        status = "🔴 ALERTE" if m['has_alert'] else "✅ OK    "
+        age = f"{(now - m['last_ok']).total_seconds() / 3600:.1f}h" if m['last_ok'] else "jamais"
+        text += f"{status}  {m['server']:<30} {m['status']:<9} dernier OK : {age:>7}\n"
+        for a in m['anomalies'].splitlines():
+            text += f"          {a}\n"
+    return text
+
+
+def send_summary_email(all_backups, alerts, model=None):
     """Envoie un email récapitulatif avec toutes les alertes sauvegardes"""
-    
+    model = model or []
+
     nb_total = len(all_backups)
     nb_alerts = len(alerts)
     nb_ok = nb_total - nb_alerts
@@ -124,9 +261,9 @@ def send_summary_email(all_backups, alerts):
     # Date et heure pour le sujet
     now_paris = datetime.now(ZoneInfo('Europe/Paris'))
     date_time_str = now_paris.strftime('%d/%m %H:%M')
-    
-    subject = f"[Grafana] {date_time_str} {old_icon} {nb_old}/{nb_total} alerte anciennes (>24h), {empty_icon} {nb_empty}/{nb_total} vides et {large_icon} {nb_too_large}/{nb_total} trop grosses (>{BACKUP_MAX_SIZE_MB}Mo)"
-    
+
+    subject = f"[Grafana] {date_time_str} {old_icon} {nb_old}/{nb_total} alerte anciennes (>24h), {empty_icon} {nb_empty}/{nb_total} vides et {large_icon} {nb_too_large}/{nb_total} trop grosses (>{BACKUP_MAX_SIZE_MB}Mo){model_subject(model)}"
+
     # Construction du tableau HTML
     html_body = f"""
 <html>
@@ -153,9 +290,11 @@ def send_summary_email(all_backups, alerts):
         Sauvegardes trop anciennes (>24h) : <strong style="color: red;">{nb_old}</strong><br>
         Sauvegardes vides (0 octets) : <strong style="color: red;">{nb_empty}</strong><br>
         Sauvegardes trop grosses (>{BACKUP_MAX_SIZE_MB}Mo) : <strong style="color: orange;">{nb_too_large}</strong><br>
-        Sauvegardes OK : <strong style="color: green;">{nb_ok}</strong>
+        Sauvegardes OK : <strong style="color: green;">{nb_ok}</strong><br>
+        Serveurs au modèle (instantanés) : <strong>{len(model)}</strong>, en alerte : <strong style="color: red;">{sum(1 for m in model if m['has_alert'])}</strong>
     </div>
-    
+    {model_html(model)}
+    <h2 style="margin-top: 20px;">📦 Autres serveurs (fichiers .tgz et .sql.gz)</h2>
     <table>
         <tr>
             <th>Statut</th>
@@ -280,7 +419,8 @@ Liste des sauvegardes :
         text_body += f"{status}  {backup_data['host']:<30} {backup_data['name']:<15} {backup_data['size_mb']:>8.1f} Mo  Âge: {backup_data['age_hours']:>6.1f}h\n"
     
     text_body += f"\n{'='*50}\n"
-    
+    text_body += model_text(model)
+
     # Envoyer l'email
     return send_email_report(
         from_email=FROM_EMAIL,
@@ -321,9 +461,10 @@ def analyze_backups(backups):
 
 def main():
     """Fonction principale"""
-    backups = get_latest_backups()
-    
-    if not backups:
+    model = get_model_backups()
+    backups = exclude_model_hosts(get_latest_backups(), model)
+
+    if not backups and not model:
         print("Erreur : Aucune donnée trouvée")
         return
     
@@ -357,8 +498,8 @@ def main():
         if is_too_large:
             nb_too_large += 1
     
-    # Déterminer s'il y a des anomalies
-    has_anomaly = nb_alerts > 0
+    # Déterminer s'il y a des anomalies (fichiers ou serveurs au modèle)
+    has_anomaly = nb_alerts > 0 or any(m['has_alert'] for m in model)
     
     # Décider si on envoie l'email
     send_email = False
@@ -381,11 +522,11 @@ def main():
     
     now_paris = datetime.now(ZoneInfo('Europe/Paris'))
     date_time_str = now_paris.strftime('%d/%m %H:%M')
-    subject = f"[Grafana] {date_time_str} {old_icon} {nb_old}/{nb_total} alerte anciennes (>24h), {empty_icon} {nb_empty}/{nb_total} vides et {large_icon} {nb_too_large}/{nb_total} trop grosses (>{BACKUP_MAX_SIZE_MB}Mo)"
-    
+    subject = f"[Grafana] {date_time_str} {old_icon} {nb_old}/{nb_total} alerte anciennes (>24h), {empty_icon} {nb_empty}/{nb_total} vides et {large_icon} {nb_too_large}/{nb_total} trop grosses (>{BACKUP_MAX_SIZE_MB}Mo){model_subject(model)}"
+
     if send_email:
         print(f"{subject} - {reason}")
-        send_summary_email(backups, alerts)
+        send_summary_email(backups, alerts, model)
         
         # Si tout est OK, sauvegarder la date du rapport
         if not has_anomaly:
