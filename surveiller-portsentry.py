@@ -59,7 +59,7 @@ PORTSENTRY_DELAY_MINUTES     = getattr(config, 'PORTSENTRY_DELAY_MINUTES', 1)
 PORTSENTRY_FIRST_RUN_MINUTES = getattr(config, 'PORTSENTRY_FIRST_RUN_MINUTES', 15)
 PORTSENTRY_MAX_WINDOW_HOURS  = getattr(config, 'PORTSENTRY_MAX_WINDOW_HOURS', 72)
 
-SQL_FORMAT = '%Y-%m-%d %H:%M:%S'
+SQL_FORMAT = '%Y-%m-%d %H:%M:%S+00'   # bornes en UTC, fuseau explicite : la session PostgreSQL est en Europe/Paris (18/12/2026)
 
 
 def load_state():
@@ -116,8 +116,8 @@ def to_datetime(ms):
 def get_portsentry_data(datasource_uid, since, until):
     """Récupère, par host, le dernier relevé reçu et les détections de la période.
     Retourne None si la requête a échoué."""
-    # Dates en UTC : valable pour une colonne time en timestamp sans fuseau (UTC)
-    # comme en timestamptz (fuseau de la session PostgreSQL : Etc/UTC)
+    # Dates en UTC avec « +00 » (SQL_FORMAT) : colonnes time en timestamptz, session PostgreSQL en
+    # Europe/Paris ; sans fuseau, les bornes étaient lues en heure de Paris (alertes 1 h en retard, 2 h l'été)
     since_sql = since.strftime(SQL_FORMAT)
     until_sql = until.strftime(SQL_FORMAT)
     # Les hosts qui ont remonté du portsentry dans les dernières 24h servent de référence
