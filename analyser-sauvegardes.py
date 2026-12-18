@@ -7,6 +7,7 @@ Interroge directement TimescaleDB et envoie des emails
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import sys
+import platform
 from config import (
     GRAFANA_URL, API_TOKEN, BACKUP_MAX_SIZE_MB,
     SMTP_SERVER, SMTP_PORT, SMTP_USE_TLS, SMTP_USERNAME, 
@@ -129,7 +130,7 @@ def get_model_backups():
             'server': r['server'], 'host': r['host'], 'time': t, 'last_ok': last_ok,
             'status': r.get('status'), 'anomalies': r.get('anomalies') or '',
             'snapshot': r.get('snapshot'), 'snapshot_count': r.get('snapshot_count'),
-            'free_pct': free_pct, 'disk_free': r.get('disk_free'),
+            'free_pct': free_pct, 'disk_free': r.get('disk_free'), 'disk_size': r.get('disk_size'),
             'dumps': json.loads(r['dumps']) if r.get('dumps') else {},
             'is_late': is_late, 'is_anomaly': is_anomaly, 'is_disk_low': is_disk_low,
             'has_alert': is_late or is_anomaly or is_disk_low,
@@ -149,13 +150,18 @@ def exclude_model_hosts(backups, model):
     return [b for b in backups if b['host'] not in hosts]
 
 
-def model_subject(model):
-    """Partie du sujet pour les serveurs au modèle"""
-    if not model:
-        return ""
-    nb_ok = sum(1 for m in model if not m['has_alert'])
-    icon = "✅" if nb_ok == len(model) else "🔴"
-    return f", {icon} {nb_ok}/{len(model)} serveurs au modèle OK"
+def build_subject(nb_total, nb_alerts, model):
+    """Sujet du mail : serveurs au modèle d'abord ; fichiers des anciens scripts (file_info) seulement s'il en reste"""
+    date_time_str = datetime.now(ZoneInfo('Europe/Paris')).strftime('%d/%m %H:%M')
+    parts = []
+    if model:
+        nb_alert_m = sum(1 for m in model if m['has_alert'])
+        parts.append(f"✅ {len(model)}/{len(model)} serveurs OK" if nb_alert_m == 0
+                     else f"🔴 {nb_alert_m} serveur{'s' if nb_alert_m > 1 else ''} en alerte sur {len(model)}")
+    if nb_total:
+        parts.append(f"✅ anciens scripts : {nb_total} fichiers OK" if nb_alerts == 0
+                     else f"🔴 anciens scripts : {nb_alerts} fichier{'s' if nb_alerts > 1 else ''} en alerte sur {nb_total}")
+    return f"[Grafana] Sauvegardes {date_time_str} " + (" ; ".join(parts) or "aucune donnée")
 
 
 def model_html(model):
@@ -163,46 +169,74 @@ def model_html(model):
     if not model:
         return ""
     now = datetime.now(timezone.utc)
-    red = 'style="background-color: red; color: white; font-weight: bold;"'
-    html = """
-    <h2 style="margin-top: 20px;">📸 Serveurs au modèle de sauvegarde (instantanés)</h2>
-    <table>
+    paris = ZoneInfo('Europe/Paris')
+    red = "background-color: red; color: white; font-weight: bold;"
+    # Styles en ligne sur chaque cellule : les règles td:nth-child du tableau « Autres serveurs » ne s'appliquent pas ici
+    td = "padding: 4px 6px; border-bottom: 1px solid #ddd; vertical-align: top;"
+    left, right, center = td + " text-align: left;", td + " text-align: right; white-space: nowrap;", td + " text-align: center;"
+
+    def go(octets):
+        return f"{octets / 1024 ** 3:,.0f}".replace(",", " ") + " Go" if octets is not None else "N/A"
+
+    def taille(octets):
+        mo = octets / 1024 ** 2
+        return f"{mo / 1024:.1f} Go" if mo >= 1024 else f"{mo:.1f} Mo"
+
+    # Un groupe par serveur de sauvegarde (le disque est le sien) ; groupes en alerte d'abord
+    groups = {}
+    for m in model:
+        groups.setdefault(m['host'], []).append(m)
+    ordre = sorted(groups, key=lambda h: (not any(m['has_alert'] for m in groups[h]), h))
+
+    html = f"""
+    <h2 style="margin-top: 20px;">📸 Serveurs (instantanés)</h2>
+    <table style="border-collapse: collapse; width: 1100px; font-size: 12px;">
         <tr>
-            <th>Statut</th>
-            <th>Serveur Odoo</th>
-            <th>Serveur de sauvegarde</th>
-            <th>Dernier passage</th>
-            <th style="text-align: right;">Dernier OK (heures)</th>
-            <th>Bases</th>
-            <th style="text-align: right;">Instantanés</th>
-            <th style="text-align: right;">Disque libre</th>
+            <th style="padding: 4px 6px; text-align: center;">Statut</th>
+            <th style="padding: 4px 6px; text-align: left;">Serveur Odoo</th>
+            <th style="padding: 4px 6px; text-align: left;">Dernier passage</th>
+            <th style="padding: 4px 6px; text-align: right;">Dernier OK il y a</th>
+            <th style="padding: 4px 6px; text-align: left;">Bases (dump)</th>
+            <th style="padding: 4px 6px; text-align: right;">Instantanés</th>
         </tr>
 """
-    for m in model:
-        last = m['time'].astimezone(ZoneInfo('Europe/Paris')).strftime('%d/%m %H:%M') if m['time'] else "N/A"
-        age = f"{(now - m['last_ok']).total_seconds() / 3600:.1f}h" if m['last_ok'] else "jamais"
-        dumps = ", ".join(f"{b} {s / (1024 * 1024):.1f} Mo" for b, s in sorted(m['dumps'].items())) or "aucun dump"
-        free = f"{m['free_pct']:.0f} % ({m['disk_free'] / 1024 ** 3:.0f} Go)" if m['free_pct'] is not None else "N/A"
+    for host in ordre:
+        ms = sorted(groups[host], key=lambda m: (not m['has_alert'], m['server']))
+        d = ms[0]
+        disk_low = any(m['is_disk_low'] for m in ms)
+        disk = (f"{go(d['disk_free'])} libres sur {go(d['disk_size'])} ({d['free_pct']:.0f} % libre)"
+                if d['free_pct'] is not None else "disque : N/A")
         html += f"""
         <tr>
-            <td class="{'alert' if m['has_alert'] else 'ok'}">{'🔴' if m['has_alert'] else '✅'}</td>
-            <td>{m['server']}</td>
-            <td>{m['host']}</td>
-            <td {red if m['is_anomaly'] else ''}>{last} {m['status']}</td>
-            <td style="text-align: right;" {red if m['is_late'] else ''}>{age}</td>
-            <td>{dumps}</td>
-            <td style="text-align: right;">{m['snapshot_count']}</td>
-            <td style="text-align: right;" {red if m['is_disk_low'] else ''}>{free}</td>
+            <td colspan="4" style="{td} background-color: #e8f0fe; font-weight: bold; font-size: 13px;">🗄️ {host}</td>
+            <td colspan="2" style="{td} background-color: #e8f0fe; text-align: right; white-space: nowrap; {red if disk_low else ''}">{disk}</td>
         </tr>
 """
-        if m['anomalies']:
+        for m in ms:
+            last = m['time'].astimezone(paris).strftime('%d/%m %H:%M') if m['time'] else "N/A"
+            age = f"{(now - m['last_ok']).total_seconds() / 3600:.1f} h".replace(".", ",") if m['last_ok'] else "jamais"
+            dumps = "<br>".join(f"{b} <span style=\"color: #666;\">{taille(s)}</span>"
+                                for b, s in sorted(m['dumps'].items())) or '<span style="color: #666;">aucune base</span>'
             html += f"""
-        <tr><td></td><td colspan="7" style="color: red;">{m['anomalies'].replace(chr(10), '<br>')}</td></tr>
+        <tr>
+            <td style="{center} font-size: 14px;">{'🔴' if m['has_alert'] else '✅'}</td>
+            <td style="{left} white-space: nowrap;">{m['server']}</td>
+            <td style="{left} white-space: nowrap; {red if m['is_anomaly'] else ''}">{last} {m['status']}</td>
+            <td style="{right} {red if m['is_late'] else ''}">{age}</td>
+            <td style="{left}">{dumps}</td>
+            <td style="{right}">{m['snapshot_count']}</td>
+        </tr>
 """
-    html += """
+            if m['anomalies']:
+                html += f"""
+        <tr><td style="{td}"></td><td colspan="5" style="{td} color: red;">{m['anomalies'].replace(chr(10), '<br>')}</td></tr>
+"""
+    html += f"""
     </table>
-    <p style="color: #666; font-size: 12px;">Rouge : dernier passage en anomalie, aucun passage réussi depuis plus de """ \
-        + f"{MODEL_MAX_AGE_H} h, ou moins de {MODEL_MIN_FREE_PCT} % de disque libre.</p>\n"
+    <p style="color: #555; font-size: 12px; margin-top: 6px;">
+        🔴 si : anomalie, aucune sauvegarde réussie depuis {MODEL_MAX_AGE_H} h, ou disque à moins de {MODEL_MIN_FREE_PCT} % libre.
+    </p>
+"""
     return html
 
 
@@ -211,7 +245,7 @@ def model_text(model):
     if not model:
         return ""
     now = datetime.now(timezone.utc)
-    text = "\nServeurs au modèle de sauvegarde (instantanés) :\n\n"
+    text = "\nServeurs (instantanés) :\n\n"
     for m in model:
         status = "🔴 ALERTE" if m['has_alert'] else "✅ OK    "
         age = f"{(now - m['last_ok']).total_seconds() / 3600:.1f}h" if m['last_ok'] else "jamais"
@@ -258,11 +292,18 @@ def send_summary_email(all_backups, alerts, model=None):
     empty_icon = "🔴" if nb_empty > 0 else "✅"
     large_icon = "🟠" if nb_too_large > 0 else "✅"
     
-    # Date et heure pour le sujet
-    now_paris = datetime.now(ZoneInfo('Europe/Paris'))
-    date_time_str = now_paris.strftime('%d/%m %H:%M')
+    subject = build_subject(nb_total, nb_alerts, model)
+    nb_alert_m = sum(1 for m in model if m['has_alert'])
 
-    subject = f"[Grafana] {date_time_str} {old_icon} {nb_old}/{nb_total} alerte anciennes (>24h), {empty_icon} {nb_empty}/{nb_total} vides et {large_icon} {nb_too_large}/{nb_total} trop grosses (>{BACKUP_MAX_SIZE_MB}Mo){model_subject(model)}"
+    # Résumé : serveurs au modèle ; fichiers des anciens scripts seulement s'il en reste
+    summary = ""
+    if model:
+        summary += (f"Serveurs : <strong>{len(model)}</strong> ; OK : <strong style=\"color: green;\">{len(model) - nb_alert_m}</strong> ; "
+                    f"en alerte : <strong style=\"color: {'red' if nb_alert_m else 'green'};\">{nb_alert_m}</strong><br>")
+    if nb_total:
+        summary += (f"Anciens scripts (fichiers .tgz et .sql.gz) : <strong>{nb_total}</strong> ; OK : <strong style=\"color: green;\">{nb_ok}</strong> ; "
+                    f"trop anciens (&gt; 24 h) : <strong style=\"color: red;\">{nb_old}</strong> ; vides : <strong style=\"color: red;\">{nb_empty}</strong> ; "
+                    f"trop gros (&gt; {BACKUP_MAX_SIZE_MB} Mo) : <strong style=\"color: orange;\">{nb_too_large}</strong><br>")
 
     # Construction du tableau HTML
     html_body = f"""
@@ -286,15 +327,13 @@ def send_summary_email(all_backups, alerts, model=None):
     
     <div class="summary">
         <strong>Résumé :</strong><br>
-        Total de sauvegardes surveillées : <strong>{nb_total}</strong><br>
-        Sauvegardes trop anciennes (>24h) : <strong style="color: red;">{nb_old}</strong><br>
-        Sauvegardes vides (0 octets) : <strong style="color: red;">{nb_empty}</strong><br>
-        Sauvegardes trop grosses (>{BACKUP_MAX_SIZE_MB}Mo) : <strong style="color: orange;">{nb_too_large}</strong><br>
-        Sauvegardes OK : <strong style="color: green;">{nb_ok}</strong><br>
-        Serveurs au modèle (instantanés) : <strong>{len(model)}</strong>, en alerte : <strong style="color: red;">{sum(1 for m in model if m['has_alert'])}</strong>
+        {summary}
     </div>
     {model_html(model)}
-    <h2 style="margin-top: 20px;">📦 Autres serveurs (fichiers .tgz et .sql.gz)</h2>
+"""
+    if all_backups:
+        html_body += """
+    <h2 style="margin-top: 20px;">📦 Anciens scripts (fichiers .tgz et .sql.gz)</h2>
     <table>
         <tr>
             <th>Statut</th>
@@ -388,11 +427,14 @@ def send_summary_email(all_backups, alerts, model=None):
         </tr>
 """
     
-    html_body += """
+    if all_backups:
+        html_body += """
     </table>
-    
+    <p style="color: #555; font-size: 12px; margin-top: 6px;">
+        🔴 si : fichier de plus de 24 h, vide, ou de plus de """ + f"{BACKUP_MAX_SIZE_MB} Mo.\n    </p>\n"
+    html_body += f"""
     <p style="margin-top: 20px; color: #666; font-size: 12px;">
-        Ce rapport est généré automatiquement par le système de surveillance des sauvegardes.
+        Rapport envoyé par analyser-sauvegardes.py sur {platform.node()}.
     </p>
 </body>
 </html>
@@ -520,9 +562,7 @@ def main():
     empty_icon = "🔴" if nb_empty > 0 else "✅"
     large_icon = "🟠" if nb_too_large > 0 else "✅"
     
-    now_paris = datetime.now(ZoneInfo('Europe/Paris'))
-    date_time_str = now_paris.strftime('%d/%m %H:%M')
-    subject = f"[Grafana] {date_time_str} {old_icon} {nb_old}/{nb_total} alerte anciennes (>24h), {empty_icon} {nb_empty}/{nb_total} vides et {large_icon} {nb_too_large}/{nb_total} trop grosses (>{BACKUP_MAX_SIZE_MB}Mo){model_subject(model)}"
+    subject = build_subject(nb_total, nb_alerts, model)
 
     if send_email:
         print(f"{subject} - {reason}")
